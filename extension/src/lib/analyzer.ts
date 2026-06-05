@@ -1,36 +1,54 @@
 // src/lib/analyzer.ts
-// Main analysis orchestrator
+// Main analysis orchestrator.
+//
+// Context-aware scraping:
+//   - When running in the POPUP/OPTIONS page → scrapeAccount() sends a message
+//     to the active x.com content script to perform the fetch (content scripts
+//     have session cookies; popup pages do not).
+//   - When running IN the content script → scrapeAccountInContentScript() is
+//     called directly (no message hop needed, already on x.com).
 
-import { scrapeAccount } from "./scraper";
+import { scrapeAccount, scrapeAccountInContentScript } from "./scraper";
 import { computeTrollScore } from "./scorer";
-import {
-  getCachedByUsername,
-  getCachedResult,
-  setCachedResult,
-} from "./cache";
+import { getCachedByUsername, getCachedResult, setCachedResult } from "./cache";
 import { getFromSharedCache, setInSharedCache } from "./shared-cache";
-import type { AnalysisResult, AnalysisRequest, AnalysisResponse, Settings } from "./types";
+import type {
+  AnalysisResult,
+  AnalysisRequest,
+  AnalysisResponse,
+  Settings,
+} from "./types";
 import { DEFAULT_SETTINGS } from "./types";
 
-// In-flight request deduplication
+// Detect whether we're running inside the content script context
+// (i.e. on an actual x.com page) vs popup/options/background.
+function isContentScriptContext(): boolean {
+  try {
+    return (
+      typeof window !== "undefined" &&
+      (window.location.hostname === "x.com" ||
+        window.location.hostname === "twitter.com")
+    );
+  } catch {
+    return false;
+  }
+}
+
+// ─── In-flight deduplication ──────────────────────────────────────────────
+
 const pendingRequests = new Map<string, Promise<AnalysisResponse>>();
 
 export async function analyzeUser(
   request: AnalysisRequest,
   settings: Settings = DEFAULT_SETTINGS
 ): Promise<AnalysisResponse> {
-  const { username, userId, forceRefresh } = request;
-  const key = userId || username.toLowerCase();
+  const key = (request.userId || request.username).toLowerCase();
 
-  // Deduplicate concurrent requests for same user
-  if (pendingRequests.has(key)) {
-    return pendingRequests.get(key)!;
-  }
+  if (pendingRequests.has(key)) return pendingRequests.get(key)!;
 
   const promise = _analyzeUser(request, settings);
   pendingRequests.set(key, promise);
   promise.finally(() => pendingRequests.delete(key));
-
   return promise;
 }
 
@@ -40,18 +58,13 @@ async function _analyzeUser(
 ): Promise<AnalysisResponse> {
   const { username, userId, forceRefresh } = request;
 
-  // Check cache first (unless force refresh)
+  // ── Cache lookup ────────────────────────────────────────────────────────
   if (!forceRefresh) {
     let cached: AnalysisResult | null = null;
 
-    if (userId) {
-      cached = await getCachedResult(userId);
-    }
-    if (!cached) {
-      cached = await getCachedByUsername(username);
-    }
+    if (userId) cached = await getCachedResult(userId);
+    if (!cached) cached = await getCachedByUsername(username);
 
-    // Try shared community cache if local miss and opted in
     if (
       !cached &&
       settings.sharedCacheEnabled &&
@@ -65,19 +78,23 @@ async function _analyzeUser(
       );
     }
 
-    if (cached) {
-      return { success: true, result: cached, fromCache: true };
-    }
+    if (cached) return { success: true, result: cached, fromCache: true };
   }
 
-  // Scrape account data
+  // ── Scrape ──────────────────────────────────────────────────────────────
   let accountData;
   try {
-    accountData = await scrapeAccount(username);
+    if (isContentScriptContext()) {
+      // Already on x.com — call directly, no message hop
+      accountData = await scrapeAccountInContentScript(username);
+    } else {
+      // Popup/options — proxy through the x.com content script
+      accountData = await scrapeAccount(username);
+    }
   } catch (err) {
     return {
       success: false,
-      error: `Failed to fetch account data: ${err instanceof Error ? err.message : "Unknown error"}`,
+      error: err instanceof Error ? err.message : "Failed to fetch account data",
     };
   }
 
@@ -85,11 +102,11 @@ async function _analyzeUser(
     return {
       success: false,
       error:
-        "Could not retrieve account data. X may be rate limiting — try again in a few minutes.",
+        "Could not retrieve account data. Make sure X.com is open in a tab and you are logged in.",
     };
   }
 
-  // Compute score
+  // ── Score ───────────────────────────────────────────────────────────────
   let result: AnalysisResult;
   try {
     result = computeTrollScore(
@@ -104,10 +121,9 @@ async function _analyzeUser(
     };
   }
 
-  // Store in local cache
+  // ── Cache write ─────────────────────────────────────────────────────────
   await setCachedResult(result);
 
-  // Contribute to shared cache if opted in (fire-and-forget)
   if (
     settings.sharedCacheEnabled &&
     settings.supabaseUrl &&
@@ -121,39 +137,28 @@ async function _analyzeUser(
   return { success: true, result, fromCache: false };
 }
 
-// Helper: determine if a user should be auto-analyzed based on settings
+// ─── Helpers ──────────────────────────────────────────────────────────────
+
 export function shouldAutoAnalyze(
   element: Element,
   settings: Settings
 ): boolean {
   if (!settings.enabled) return false;
-
   if (settings.showBadgesOn === "replies") {
-    const isInReply =
-      !!element.closest('[data-testid="tweet"]') ||
-      !!element.closest("[data-testid='reply']");
-    if (!isInReply) return false;
+    return !!element.closest('[data-testid="tweet"]');
   }
-
   return true;
 }
 
-// Rate limiting: track how many analyses in the last minute
 const analysisTimestamps: number[] = [];
-const MAX_ANALYSES_PER_MINUTE = 10;
+const MAX_PER_MINUTE = 10;
 
 export function isRateLimited(): boolean {
-  const now = Date.now();
-  const oneMinuteAgo = now - 60000;
-
-  while (
-    analysisTimestamps.length > 0 &&
-    analysisTimestamps[0] < oneMinuteAgo
-  ) {
+  const cutoff = Date.now() - 60000;
+  while (analysisTimestamps.length && analysisTimestamps[0] < cutoff) {
     analysisTimestamps.shift();
   }
-
-  return analysisTimestamps.length >= MAX_ANALYSES_PER_MINUTE;
+  return analysisTimestamps.length >= MAX_PER_MINUTE;
 }
 
 export function recordAnalysis(): void {

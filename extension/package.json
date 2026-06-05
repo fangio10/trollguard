@@ -1,0 +1,39 @@
+{
+  "name": "trollguard",
+  "displayName": "TrollGuard — Crypto FUD Blocker",
+  "version": "1.0.0",
+  "description": "Automatically detect and block crypto FUD trolls on X (Twitter)",
+  "private": true,
+  "scripts": {
+    "dev": "plasmo dev",
+    "build": "plasmo build",
+    "package": "plasmo package",
+    "lint": "eslint src --ext .ts,.tsx",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@xenova/transformers": "^2.17.2",
+    "plasmo": "^0.90.5",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@plasmohq/messaging": "^0.6.2",
+    "@types/chrome": "^0.0.268",
+    "@types/react": "^18.3.3",
+    "@types/react-dom": "^18.3.0",
+    "typescript": "^5.4.5"
+  },
+  "manifest": {
+    "host_permissions": [
+      "https://x.com/*",
+      "https://twitter.com/*"
+    ],
+    "permissions": [
+      "storage",
+      "activeTab",
+      "alarms",
+      "contextMenus"
+    ]
+  }
+}
